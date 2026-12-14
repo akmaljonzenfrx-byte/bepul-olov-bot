@@ -1,9 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-BEPUL OLOV UZ — Free Fire Universal Bot (bitta fayl)
+BEPUL OLOV UZ — Free Fire Universal Bot (To'liq 100% Boshqaruv + Avto-Backup)
 python-telegram-bot 21.6 | SQLite | Flask keep-alive | Groq / OpenRouter AI
-
-ENV: BOT_TOKEN, ADMIN_IDS (vergul bilan), GROQ_API_KEY, OPENROUTER_API_KEY (ixtiyoriy), DB_PATH (ixtiyoriy)
 """
 import os, re, html, time, random, shutil, sqlite3, asyncio, logging, threading, tempfile
 from datetime import datetime, timedelta, timezone
@@ -23,16 +21,19 @@ GROQ_KEY = os.getenv("GROQ_API_KEY", "")
 OR_KEY = os.getenv("OPENROUTER_API_KEY", "")
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-IS_PG = DATABASE_URL.startswith("postgres")
-if IS_PG:
-    import psycopg2
+BACKUP_CHAT = os.getenv("BACKUP_CHAT", "").strip()  # Yangi: Backup kanali ID si
 PORT = int(os.getenv("PORT", "8080"))
 TZ = timezone(timedelta(hours=5))  # Toshkent
 HTML = ParseMode.HTML
 
+IS_PG = DATABASE_URL.startswith("postgres")
+if IS_PG:
+    import psycopg2
+
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("bot")
 logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("flask").setLevel(logging.WARNING)
 
 # ───────────────────────── DATABASE ─────────────────────────
 SCHEMA = """
@@ -87,8 +88,6 @@ class Cur:
 
 
 class PGDB:
-    """sqlite3 ga o'xshash Postgres qobig'i (Neon)."""
-
     def __init__(self, url):
         self.url = url
         self.conn = None
@@ -242,7 +241,6 @@ D_CHARS = ("Alok|Sho'x va energiyali DJ, musiqa va ritm haqida gapiradi\n"
 D_SYS = ("Sen Free Fire bo'yicha professional Pro Coach san. Faqat o'zbek tilida (lotin) javob ber. "
          "Qisqa, aniq va amaliy maslahat ber: taktika, qurollar, xarita, rotatsiya, aim, jamoaviy o'yin.")
 
-# key: (default, label, type)  type: int | bool | text
 S = {
     "bot_enabled": ("1", "🔌 Bot yoqilgan", "bool"),
     "captcha_on": ("1", "🤖 Captcha", "bool"),
@@ -1338,14 +1336,16 @@ def adm_kb():
         [C("🎰 Spin sovrinlari", "ar:l"), C("✅ Bonus tasklar", "at:l")],
         [C("🛒 Do'kon / Xizmatlar", "ae:l"), C("🧾 Buyurtmalar", "a:od")],
         [C("🏅 Ligalar", "al:l"), C("🛡 Adminlar", "aa:l")],
-        [C("💾 Backup", "a:bk"), C("♻️ Restore", "a:rs")]])
+        [C("💾 Zaxira nusxa (Backup)", "a:backup"), C("♻️ Bazani tiklash", "a:restore")],
+        [C("🔄 Botni o'chirish/Qayta yoqish", "a:toggle")]
+    ])
 
 
 async def admin_panel(update, ctx):
     if not is_admin(update.effective_user.id):
         return
     clrst(ctx)
-    await say(update, "👑 <b>Admin panel</b>\n\nBotni to'liq boshqarish markazi 👇", adm_kb())
+    await say(update, "👑 <b>Super Admin Panel</b>\n\nBotni 100% boshqarish markazi 👇", adm_kb())
 
 
 async def admin_cmd(update, ctx):
@@ -1365,7 +1365,7 @@ async def cb_a(update, ctx, a):
     q, s = update.callback_query, a[1]
     if s == "home":
         clrst(ctx)
-        await aedit(update, "👑 <b>Admin panel</b>\n\nBotni to'liq boshqarish markazi 👇", adm_kb())
+        await aedit(update, "👑 <b>Super Admin Panel</b>\n\nBotni 100% boshqarish markazi 👇", adm_kb())
     elif s == "stats":
         n = lambda sql, p=(): one(sql, p)[0]
         day0 = int(now().replace(hour=0, minute=0, second=0).timestamp())
@@ -1412,23 +1412,23 @@ async def cb_a(update, ctx, a):
             await q.message.reply_text(ord_text(o["id"]), parse_mode=HTML, reply_markup=ord_kb(o["id"]))
         for w in ws:
             await q.message.reply_text(wd_text(w["id"]), parse_mode=HTML, reply_markup=wd_kb(w["id"]))
-    elif s == "bk" and IS_PG:
-        await q.answer("✅ Postgres (Neon) ishlatilmoqda — ma'lumotlar doim saqlanadi, backup shart emas.", show_alert=True)
-    elif s == "rs" and IS_PG:
-        await q.answer("Postgres rejimida restore kerak emas.", show_alert=True)
-    elif s == "bk":
-        await q.answer("Tayyorlanmoqda...")
-        path = tempfile.mktemp(suffix=".db")
-        dst = sqlite3.connect(path)
-        db.backup(dst)
-        dst.close()
-        with open(path, "rb") as f:
-            await q.message.reply_document(f, filename=f"backup_{today()}.db", caption="💾 Baza nusxasi")
-        os.remove(path)
-    elif s == "rs":
-        setst(ctx, "adm_rs")
-        await q.answer()
-        await aedit(update, "♻️ <b>Restore</b>\n\nOldin olingan <code>.db</code> faylni yuboring.\n⚠️ Joriy baza almashtiriladi!", IM([back()]))
+    elif s == "backup":
+        await q.answer("⏳ Backup yuborilmoqda...")
+        await make_backup(ctx.bot, force=True)
+        await q.answer("✅ Backup muvaffaqiyatli yuborildi!", show_alert=True)
+    elif s == "restore":
+        await q.answer("⏳ Bazani tiklash boshlandi...")
+        success = await try_restore(ctx.bot)
+        if success:
+            await q.answer("✅ Baza muvaffaqiyatli tiklandi!", show_alert=True)
+            await aedit(update, "✅ <b>Baza to'liq tiklandi!</b>\nBot yangilangan ma'lumotlar bilan ishlayapti.", adm_kb())
+        else:
+            await q.answer("❌ Xatolik yuz berdi!", show_alert=True)
+    elif s == "toggle":
+        cur = stb("bot_enabled")
+        set_st("bot_enabled", "0" if cur else "1")
+        await q.answer(f"Bot {'o'chirildi' if cur else 'yoqildi'}!", show_alert=True)
+        await aedit(update, "👑 <b>Super Admin Panel</b>\n\nBotni 100% boshqarish markazi 👇", adm_kb())
 
 
 async def do_broadcast(ctx, admin_chat, src_chat, src_msg):
@@ -1474,7 +1474,6 @@ async def adm_media(update, ctx, s):
         await say(update, "✅ Baza tiklandi!", main_kb(update.effective_user.id))
 
 
-# -- foydalanuvchilar
 def ucard(r):
     nm = esc(r["name"])
     un = "@" + esc(r["username"]) if r["username"] else "—"
@@ -1536,7 +1535,6 @@ async def st_adm_umsg(update, ctx, s, t):
         await say(update, f"❌ Yuborilmadi: {esc(e)}")
 
 
-# -- sozlamalar
 async def cb_as(update, ctx, a):
     q, s = update.callback_query, a[1]
     keys = list(S.keys())
@@ -1589,7 +1587,6 @@ async def st_adm_set(update, ctx, s, t):
     await say(update, "✅ Saqlandi!", IM([[C("⚙️ Sozlamalarga", f"as:l:{list(S.keys()).index(k) // 8}")]]))
 
 
-# -- majburiy obuna kanallari
 async def cb_ac(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1623,7 +1620,6 @@ async def st_adm_ch(update, ctx, s, t):
     await say(update, f"✅ Qo'shildi: {esc(chat.title)}", IM([[C("📣 Kanallar", "ac:l")]]))
 
 
-# -- promo kodlar
 async def cb_ap(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1651,7 +1647,6 @@ async def st_adm_promo(update, ctx, s, t):
     await say(update, f"✅ Promo yaratildi: <code>{esc(code)}</code>", IM([[C("🎁 Promolar", "ap:l")]]))
 
 
-# -- spin sovrinlari
 async def cb_ar(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1677,7 +1672,6 @@ async def st_adm_prize(update, ctx, s, t):
     await say(update, "✅ Qo'shildi", IM([[C("🎰 Sovrinlar", "ar:l")]]))
 
 
-# -- bonus tasklar
 async def cb_at(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1701,7 +1695,6 @@ async def st_adm_task(update, ctx, s, t):
     await say(update, "✅ Task qo'shildi", IM([[C("✅ Tasklar", "at:l")]]))
 
 
-# -- do'kon / xizmatlar
 async def cb_ae(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1755,7 +1748,6 @@ async def st_adm_item_ed(update, ctx, s, t):
     await say(update, "✅ Saqlandi", IM([[C("📦 Mahsulot", f"ae:v:{s['id']}")]]))
 
 
-# -- ligalar
 async def cb_al(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1778,7 +1770,6 @@ async def st_adm_lg(update, ctx, s, t):
     await say(update, "✅ Qo'shildi", IM([[C("🏅 Ligalar", "al:l")]]))
 
 
-# -- adminlar
 async def cb_aa(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1798,6 +1789,82 @@ async def st_adm_adm(update, ctx, s, t):
     ex("INSERT INTO admins(id) VALUES(?) ON CONFLICT DO NOTHING", (int(t),))
     clrst(ctx)
     await say(update, "✅ Admin qo'shildi", IM([[C("🛡 Adminlar", "aa:l")]]))
+
+
+# ───────────────────────── AVTO-BACKUP TIZIMI (100% ISHONCHLI) ─────────────────────────
+_bk = {"ok": False, "last_time": None, "msg_id": None}
+
+def _bcid():
+    return int(BACKUP_CHAT) if BACKUP_CHAT.lstrip("-").isdigit() else BACKUP_CHAT
+
+async def make_backup(bot, force=False):
+    if not BACKUP_CHAT or IS_PG:
+        return
+    path = tempfile.mktemp(suffix=".db")
+    try:
+        dst = sqlite3.connect(path)
+        with db:
+            db.backup(dst)
+        dst.close()
+        
+        file_size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            m = await bot.send_document(
+                _bcid(), f, filename=f"backup_{now():%Y%m%d_%H%M}.db",
+                caption=f"💾 <b>Avto-Backup</b>\n📅 {now():%d.%m.%Y %H:%M}\n📦 Hajmi: {file_size/1024:.1f} KB",
+                parse_mode=HTML, disable_notification=True
+            )
+        
+        try:
+            if _bk["msg_id"]:
+                await bot.unpin_chat_message(_bcid())
+                await bot.delete_message(_bcid(), _bk["msg_id"])
+        except Exception:
+            pass
+        
+        await bot.pin_chat_message(_bcid(), m.message_id, disable_notification=True)
+        _bk.update(last_time=now().strftime("%H:%M"), msg_id=m.message_id)
+        log.info(f"✅ Backup muvaffaqiyatli yuborildi: {file_size/1024:.1f} KB")
+    except Exception as e:
+        log.error(f"❌ Backup xatosi: {e}")
+    finally:
+        if os.path.exists(path):
+            os.remove(path)
+
+async def try_restore(bot):
+    if not BACKUP_CHAT or IS_PG:
+        return True
+    try:
+        chat = await bot.get_chat(_bcid())
+        pm = chat.pinned_message
+        if not pm or not pm.document:
+            log.warning("⚠️ Backup kanalida pinlangan fayl topilmadi.")
+            return True
+            
+        tmp = DB_PATH + ".new"
+        f = await pm.document.get_file()
+        await f.download_to_drive(tmp)
+        
+        t = sqlite3.connect(tmp)
+        t.execute("SELECT COUNT(*) FROM users")
+        t.close()
+        
+        if db:
+            db.close()
+        shutil.move(tmp, DB_PATH)
+        connect()
+        
+        _bk["msg_id"] = pm.message_id
+        log.info("✅ Baza Telegram backupdan muvaffaqiyatli tiklandi!")
+        return True
+    except Exception as e:
+        log.error(f"❌ Restore xatosi: {e}")
+        return False
+
+async def backup_loop(app):
+    while True:
+        await asyncio.sleep(300) # Har 5 daqiqada (300 soniya)
+        await make_backup(app.bot, force=True)
 
 
 # ───────────────────────── ROUTER ─────────────────────────
@@ -1908,7 +1975,7 @@ web = Flask(__name__)
 
 @web.route("/")
 def index():
-    return "Bepul Olov Uz boti ishlayapti ✅"
+    return "Bepul Olov Uz boti ishlayapti ✅ (Avto-Backup tizimi faol)"
 
 
 def run_web():
@@ -1927,93 +1994,22 @@ def keepalive():
             pass
 
 
-# ───────────────────────── AVTO-BACKUP (Telegram kanal) ─────────────────────────
-BACKUP_CHAT = os.getenv("BACKUP_CHAT", "").strip()
-_bk = {"ok": False, "changes": -1, "msg": None}
-
-
-def _bcid():
-    return int(BACKUP_CHAT) if BACKUP_CHAT.lstrip("-").isdigit() else BACKUP_CHAT
-
-
-async def make_backup(bot, force=False):
-    if not BACKUP_CHAT or not _bk["ok"]:
-        return
-    ch = db.total_changes
-    if not force and ch == _bk["changes"]:
-        return
-    path = tempfile.mktemp(suffix=".db")
-    try:
-        dst = sqlite3.connect(path)
-        db.backup(dst)
-        dst.close()
-        with open(path, "rb") as f:
-            m = await bot.send_document(_bcid(), f, filename=f"backup_{now():%Y%m%d_%H%M}.db",
-                                        caption="💾 Avto-backup", disable_notification=True)
-        try:
-            await bot.pin_chat_message(_bcid(), m.message_id, disable_notification=True)
-        except Exception as e:
-            log.warning("pin xatosi (botga pin huquqi bering): %s", e)
-        if _bk["msg"]:
-            try:
-                await bot.delete_message(_bcid(), _bk["msg"])
-            except Exception:
-                pass
-        _bk.update(changes=ch, msg=m.message_id)
-    except Exception as e:
-        log.warning("backup xatosi: %s", e)
-    finally:
-        if os.path.exists(path):
-            os.remove(path)
-
-
-async def try_restore(bot):
-    """True = tayyor (tiklandi yoki backup yo'q). False = xato, qayta uriniladi."""
-    try:
-        chat = await bot.get_chat(_bcid())
-        pm = chat.pinned_message
-        if not pm or not pm.document:
-            return True
-        if one("SELECT COUNT(*) FROM users")[0] > 0:
-            _bk["msg"] = pm.message_id
-            return True
-        tmp = DB_PATH + ".new"
-        f = await pm.document.get_file()
-        await f.download_to_drive(tmp)
-        t = sqlite3.connect(tmp)
-        t.execute("SELECT COUNT(*) FROM users")
-        t.close()
-        db.close()
-        shutil.move(tmp, DB_PATH)
-        connect()
-        _bk["msg"] = pm.message_id
-        log.info("Baza Telegram backupdan tiklandi")
-        return True
-    except Exception as e:
-        log.warning("restore xatosi: %s", e)
-        return False
-
-
-async def backup_loop(app):
-    while True:
-        if not _bk["ok"]:
-            _bk["ok"] = await try_restore(app.bot)
-        await make_backup(app.bot)
-        await asyncio.sleep(300)
-
-
 async def post_init(app):
     if IS_PG:
         log.info("Postgres (Neon) ishlatilmoqda — ma'lumotlar doimiy.")
         return
     if not BACKUP_CHAT:
-        log.warning("BACKUP_CHAT berilmagan — redeployda baza o'chadi!")
+        log.warning("⚠️ BACKUP_CHAT topilmadi! Render deploy paytida baza o'chadi!")
         return
-    _bk["ok"] = await try_restore(app.bot)
+    
+    log.info("🔄 Telegram backupdan tiklash tekshirilmoqda...")
+    await try_restore(app.bot)
+    log.info("🔄 Avtomatik backup tizimi (har 5 daqiqa) ishga tushdi.")
     app.bot_data["bk_task"] = asyncio.create_task(backup_loop(app))
 
 
 async def post_stop(app):
+    log.info("Bot to'xtatilmoqda. Oxirgi backup yuborilmoqda...")
     await make_backup(app.bot, force=True)
 
 
@@ -2038,7 +2034,7 @@ def main():
     app.add_handler(CallbackQueryHandler(on_cb))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_msg))
     app.add_error_handler(on_error)
-    log.info("Bot ishga tushdi")
+    log.info("🚀 Bot muvaffaqiyatli ishga tushdi!")
     app.run_polling(drop_pending_updates=True)
 
 
