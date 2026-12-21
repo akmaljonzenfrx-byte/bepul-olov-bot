@@ -1,19 +1,34 @@
 # -*- coding: utf-8 -*-
 """
-BEPUL OLOV UZ — Free Fire Universal Bot (To'liq 100% Boshqaruv + Avto-Backup)
-python-telegram-bot 21.6 | SQLite | Flask keep-alive | Groq / OpenRouter AI
+BEPUL OLOV UZ — Free Fire Universal Bot (bitta fayl)  |  v2
+python-telegram-bot 21.x | SQLite (yoki Postgres) | Flask keep-alive | Groq / OpenRouter AI
+
+ENV:
+  BOT_TOKEN        — bot tokeni (majburiy)
+  ADMIN_IDS        — admin ID lari, vergul bilan
+  BACKUP_CHAT      — backup kanali (@kanal yoki -100... ID). Bot kanalda ADMIN bo'lishi shart
+                     (xabar yuborish + xabarni pin qilish huquqi bilan)
+  GROQ_API_KEY, OPENROUTER_API_KEY (ixtiyoriy), DB_PATH (ixtiyoriy), DATABASE_URL (ixtiyoriy, Postgres)
+
+BACKUP TIZIMI (SQLite rejimida):
+  • Har N daqiqada (standart 5) baza o'zgargan bo'lsa, .db fayl kanalga yuboriladi va PIN qilinadi.
+  • Eski backup xabari o'chiriladi — kanalda doim bitta (eng yangi) fayl turadi.
+  • Render qayta deploy bo'lganda baza bo'sh bo'ladi → bot ishga tushganda kanaldagi PIN qilingan
+    faylni o'zi yuklab, bazani to'liq tiklaydi (foydalanuvchilar, almaz, balans, buyurtmalar — hammasi).
+  • Tiklanish tugamaguncha oddiy foydalanuvchilar uchun bot "texnik ish" rejimida turadi
+    (yangi bo'sh baza yaratilib, eski ma'lumotni ustidan yozib yubormaslik uchun).
 """
-import os, re, html, time, random, shutil, sqlite3, asyncio, logging, threading, tempfile
+import os, re, io, csv, json, html, time, random, shutil, sqlite3, asyncio, logging, threading, tempfile
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from flask import Flask
-from telegram import (InlineKeyboardButton as IB, InlineKeyboardMarkup as IM,
+from telegram import (Update, InlineKeyboardButton as IB, InlineKeyboardMarkup as IM,
                       ReplyKeyboardMarkup, KeyboardButton)
 from telegram.constants import ParseMode
 from telegram.error import RetryAfter
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-                          filters)
+                          TypeHandler, filters)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 ENV_ADMINS = {int(x) for x in re.findall(r"\d+", os.getenv("ADMIN_IDS", ""))}
@@ -21,19 +36,22 @@ GROQ_KEY = os.getenv("GROQ_API_KEY", "")
 OR_KEY = os.getenv("OPENROUTER_API_KEY", "")
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-BACKUP_CHAT = os.getenv("BACKUP_CHAT", "").strip()  # Yangi: Backup kanali ID si
+BACKUP_CHAT = os.getenv("BACKUP_CHAT", "").strip()
+IS_PG = DATABASE_URL.startswith("postgres")
+if IS_PG:
+    import psycopg2
 PORT = int(os.getenv("PORT", "8080"))
 TZ = timezone(timedelta(hours=5))  # Toshkent
 HTML = ParseMode.HTML
 
-IS_PG = DATABASE_URL.startswith("postgres")
-if IS_PG:
-    import psycopg2
-
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 log = logging.getLogger("bot")
 logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("flask").setLevel(logging.WARNING)
+
+# backup holati: ok = baza tayyor (tiklash tugagan), changes = oxirgi backupdagi total_changes
+_bk = {"ok": False, "changes": -1, "msg": None, "ts": 0, "size": 0, "err": "", "busy": False, "warned": False,
+       "had_pin": False, "urgent": False}
+URGENT = re.compile(r"balance|INSERT INTO (orders|withdrawals|promo_uses)|UPDATE (orders|withdrawals) SET status", re.I)
 
 # ───────────────────────── DATABASE ─────────────────────────
 SCHEMA = """
@@ -59,6 +77,7 @@ CREATE TABLE IF NOT EXISTS withdrawals(id INTEGER PRIMARY KEY AUTOINCREMENT, use
  ff_id TEXT, status TEXT, ts INTEGER);
 CREATE TABLE IF NOT EXISTS leagues(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, emoji TEXT, min_points INTEGER);
 CREATE TABLE IF NOT EXISTS partner_ads(user_id INTEGER PRIMARY KEY, mode TEXT, ts INTEGER);
+CREATE TABLE IF NOT EXISTS states(user_id INTEGER PRIMARY KEY, data TEXT);
 """
 db = None
 PGSCHEMA = (SCHEMA.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "BIGSERIAL PRIMARY KEY")
@@ -76,9 +95,10 @@ class Row:
 
 
 class Cur:
-    def __init__(self, out=None, lastrowid=None):
+    def __init__(self, out=None, lastrowid=None, rowcount=0):
         self._r = out or []
         self.lastrowid = lastrowid
+        self.rowcount = rowcount
 
     def fetchone(self):
         return self._r[0] if self._r else None
@@ -88,6 +108,8 @@ class Cur:
 
 
 class PGDB:
+    """sqlite3 ga o'xshash Postgres qobig'i (Neon)."""
+
     def __init__(self, url):
         self.url = url
         self.conn = None
@@ -116,6 +138,7 @@ class PGDB:
                 except Exception:
                     pass
                 self._open()
+        rc = cur.rowcount
         out = []
         if cur.description:
             keys = [d[0] for d in cur.description]
@@ -124,7 +147,7 @@ class PGDB:
         lid = None
         if ret and out:
             lid, out = out[0]["id"], []
-        return Cur(out, lid)
+        return Cur(out, lid, rc)
 
     def commit(self):
         pass
@@ -178,6 +201,8 @@ def connect():
 def ex(sql, a=()):
     c = db.execute(sql, a)
     db.commit()
+    if URGENT.search(sql):
+        _bk["urgent"] = True
     return c
 
 
@@ -238,11 +263,18 @@ D_CHARS = ("Alok|Sho'x va energiyali DJ, musiqa va ritm haqida gapiradi\n"
            "Skyler|Baland ruhli, ovozi balandday gapiradi\n"
            "Hayato|Samuray, hurmat va intizom bilan gapiradi\n"
            "Moco|Sirli xaker, jumboqlar bilan gapiradi")
-D_SYS = ("Sen Free Fire bo'yicha professional Pro Coach san. Faqat o'zbek tilida (lotin) javob ber. "
+D_SYS = ("Sen Free Fire bo'yicha professional Pro Coach'san. Faqat o'zbek tilida (lotin) javob ber. "
          "Qisqa, aniq va amaliy maslahat ber: taktika, qurollar, xarita, rotatsiya, aim, jamoaviy o'yin.")
 
+# key: (default, label, type)  type: int | bool | text
 S = {
     "bot_enabled": ("1", "🔌 Bot yoqilgan", "bool"),
+    "ai_on": ("1", "🤖 AI bo'limi", "bool"),
+    "spin_on": ("1", "🎰 Spin bo'limi", "bool"),
+    "promo_on": ("1", "🎁 Promo bo'limi", "bool"),
+    "partner_on": ("1", "🤝 Sherik bo'limi", "bool"),
+    "shop_on": ("1", "🛒 Do'kon/Xizmat bo'limi", "bool"),
+    "withdraw_on": ("1", "💳 Almaz yechish", "bool"),
     "captcha_on": ("1", "🤖 Captcha", "bool"),
     "phone_on": ("1", "📱 Telefon tasdiqlash", "bool"),
     "phone_prefix": ("998", "🌍 Telefon prefiksi (bo'sh=hammasi)", "text"),
@@ -255,6 +287,7 @@ S = {
     "min_withdraw": ("50", "💳 Minimal yechish (almaz)", "int"),
     "ai_limit": ("30", "🤖 Kunlik AI limit", "int"),
     "ad_hours": ("24", "⏰ Sherik e'loni muddati (soat)", "int"),
+    "backup_min": ("5", "💾 Backup oralig'i (daqiqa)", "int"),
     "proofs_url": ("", "📜 Isbotlar havolasi (URL)", "text"),
     "proofs_chat": ("", "📣 Isbotlar kanali (@kanal yoki ID)", "text"),
     "ai_model_groq": ("llama-3.3-70b-versatile", "🧠 Groq modeli", "text"),
@@ -341,6 +374,11 @@ def credit(uid, n):
     ex("UPDATE users SET balance=balance+?, earned=earned+? WHERE id=?", (n, max(n, 0), uid))
 
 
+def debit(uid, n):
+    """Atomik yechish: balans yetarli bo'lsa True."""
+    return ex("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", (n, uid, n)).rowcount > 0
+
+
 def tag(r):
     return "@" + esc(r["username"]) if r["username"] else f"ID:{r['id']}"
 
@@ -378,28 +416,60 @@ async def say(update, text, kb=None, plain=False, preview=False):
 async def aedit(update, text, kb=None):
     q = update.callback_query
     try:
-        await q.message.edit_text(text, parse_mode=HTML, reply_markup=kb, disable_web_page_preview=True)
+        await q.message.edit_text(text[:4000], parse_mode=HTML, reply_markup=kb, disable_web_page_preview=True)
     except Exception as e:
         if "not modified" not in str(e).lower():
-            await q.message.reply_text(text, parse_mode=HTML, reply_markup=kb, disable_web_page_preview=True)
+            await q.message.reply_text(text[:4000], parse_mode=HTML, reply_markup=kb, disable_web_page_preview=True)
+
+
+def save_state(ctx, s):
+    uid = ctx.user_data.get("uid")
+    if uid:
+        ex("INSERT INTO states(user_id,data) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET data=excluded.data",
+           (uid, json.dumps(s, ensure_ascii=False)))
 
 
 def setst(ctx, name, **kw):
-    ctx.user_data["st"] = {"n": name, **kw}
+    s = {"n": name, **kw}
+    ctx.user_data["st"] = s
+    ctx.user_data["st_loaded"] = True
+    save_state(ctx, s)
 
 
 def getst(ctx):
-    return ctx.user_data.get("st")
+    """Foydalanuvchi qaysi qadamda turganini qaytaradi (restartdan keyin ham bazadan tiklanadi)."""
+    s = ctx.user_data.get("st")
+    if s is None and not ctx.user_data.get("st_loaded"):
+        ctx.user_data["st_loaded"] = True
+        uid = ctx.user_data.get("uid")
+        r = one("SELECT data FROM states WHERE user_id=?", (uid,)) if uid else None
+        if r:
+            try:
+                s = json.loads(r["data"])
+                ctx.user_data["st"] = s
+            except Exception:
+                s = None
+    return s
 
 
 def clrst(ctx):
-    ctx.user_data.pop("st", None)
+    had = ctx.user_data.pop("st", None) is not None
+    ctx.user_data["st_loaded"] = True
+    uid = ctx.user_data.get("uid")
+    if uid and (had or True):
+        db.execute("DELETE FROM states WHERE user_id=?", (uid,))
+        db.commit()
 
 
-async def notify_admins(ctx, text, kb=None):
+async def track(update, ctx):
+    if update.effective_user:
+        ctx.user_data["uid"] = update.effective_user.id
+
+
+async def notify_admins(bot, text, kb=None):
     for i in admin_ids():
         try:
-            await ctx.bot.send_message(i, text, parse_mode=HTML, reply_markup=kb)
+            await bot.send_message(i, text, parse_mode=HTML, reply_markup=kb)
         except Exception:
             pass
 
@@ -472,11 +542,19 @@ async def verify_step(update, ctx, r):
     await finish_verify(update, ctx)
 
 
+def db_ready():
+    """Backup kanalidan tiklash tugamaguncha oddiy foydalanuvchilar kiritilmaydi."""
+    return IS_PG or not BACKUP_CHAT or _bk["ok"]
+
+
 async def gate(update, ctx):
     u = update.effective_user
-    r = ensure_user(u)
+    r = ensure_user(u) if db_ready() else get_user(u.id)
     if is_admin(u.id):
         return True
+    if not db_ready():
+        await say(update, st("maint_text") if r else D_MAINT)
+        return False
     if r["banned"]:
         await say(update, st("banned_text"))
         return False
@@ -499,25 +577,28 @@ async def finish_verify(update, ctx):
     u = update.effective_user
     r = get_user(u.id)
     if not r["verified"]:
-        upd(u.id, verified=1)
-        if sti("start_bonus"):
-            credit(u.id, sti("start_bonus"))
-        ref = r["ref_by"]
-        rr = get_user(ref) if ref else None
-        if rr and not rr["banned"]:
-            credit(ref, sti("ref_reward"))
-            ex("UPDATE users SET points=points+?, refs=refs+1 WHERE id=?", (sti("ref_points"), ref))
-            try:
-                await ctx.bot.send_message(
-                    ref, f"🎉 Do'stingiz <b>{esc(u.full_name)}</b> tasdiqlandi!\n💎 +{sti('ref_reward')} Almaz hisobingizga qo'shildi.",
-                    parse_mode=HTML)
-            except Exception:
-                pass
+        # atomik: faqat birinchi marta tasdiqlanganda bonus va taklif mukofoti beriladi
+        if ex("UPDATE users SET verified=1 WHERE id=? AND verified=0", (u.id,)).rowcount > 0:
+            if sti("start_bonus"):
+                credit(u.id, sti("start_bonus"))
+            ref = r["ref_by"]
+            rr = get_user(ref) if ref else None
+            if rr and not rr["banned"]:
+                credit(ref, sti("ref_reward"))
+                ex("UPDATE users SET points=points+?, refs=refs+1 WHERE id=?", (sti("ref_points"), ref))
+                try:
+                    await ctx.bot.send_message(
+                        ref, f"🎉 Do'stingiz <b>{esc(u.full_name)}</b> tasdiqlandi!\n💎 +{sti('ref_reward')} Almaz hisobingizga qo'shildi.",
+                        parse_mode=HTML)
+                except Exception:
+                    pass
     if await gate(update, ctx):
         await say(update, st("welcome"), main_kb(u.id))
 
 
 async def start(update, ctx):
+    if not db_ready() and not is_admin(update.effective_user.id):
+        return await say(update, D_MAINT)
     ref = None
     if ctx.args and ctx.args[0].startswith("ref_"):
         try:
@@ -532,6 +613,8 @@ async def start(update, ctx):
 
 async def on_contact(update, ctx):
     u, c = update.effective_user, update.message.contact
+    if not db_ready() and not is_admin(u.id):
+        return await say(update, D_MAINT)
     ensure_user(u)
     if c.user_id != u.id:
         return await say(update, "❌ Faqat o'zingizning raqamingizni yuboring.")
@@ -547,21 +630,17 @@ async def on_contact(update, ctx):
 
 async def cb_cap(update, ctx, a):
     q = update.callback_query
-    if str(ctx.user_data.get("cap")) == a[1]:
+    ok = str(ctx.user_data.get("cap")) == a[1]
+    if ok:
         ctx.user_data["cap_ok"] = True
         await q.answer("✅ To'g'ri!")
-        try:
-            await q.message.delete()
-        except Exception:
-            pass
-        await verify_step(update, ctx, get_user(q.from_user.id))
     else:
         await q.answer("❌ Noto'g'ri, qayta urinib ko'ring", show_alert=True)
-        try:
-            await q.message.delete()
-        except Exception:
-            pass
-        await verify_step(update, ctx, get_user(q.from_user.id))
+    try:
+        await q.message.delete()
+    except Exception:
+        pass
+    await verify_step(update, ctx, get_user(q.from_user.id))
 
 
 async def cb_sub(update, ctx, a):
@@ -733,7 +812,8 @@ async def st_promo(update, ctx, s, t):
         return await say(update, "😔 Bu promo kod limiti tugagan.")
     if one("SELECT 1 FROM promo_uses WHERE user_id=? AND code=?", (uid, code)):
         return await say(update, "⚠️ Siz bu promo kodni allaqachon ishlatgansiz.")
-    ex("UPDATE promos SET used=used+1 WHERE code=?", (code,))
+    if ex("UPDATE promos SET used=used+1 WHERE code=? AND (max_uses=0 OR used<max_uses)", (code,)).rowcount < 1:
+        return await say(update, "😔 Bu promo kod limiti tugagan.")
     ex("INSERT INTO promo_uses(user_id,code,ts) VALUES(?,?,?)", (uid, code, ts()))
     credit(uid, p["amount"])
     await say(update, f"🎉 Promo kod faollashtirildi!\n💎 +{p['amount']} Almaz\n💰 Balans: {get_user(uid)['balance']} 💎")
@@ -801,18 +881,20 @@ async def cb_spin(update, ctx, a):
     f, p, b, bal = spin_info(uid)
     if (kind == "free" and f <= 0) or (kind == "paid" and p <= 0) or (kind == "bonus" and b <= 0):
         return await q.answer("❌ Bu turdagi spin qolmagan", show_alert=True)
-    if kind == "paid":
-        if bal < sti("spin_price"):
-            return await q.answer("❌ Almaz yetarli emas", show_alert=True)
-        ex("UPDATE users SET balance=balance-?, paid_used=paid_used+1 WHERE id=?", (sti("spin_price"), uid))
-    elif kind == "free":
-        ex("UPDATE users SET free_used=free_used+1 WHERE id=?", (uid,))
-    else:
-        ex("UPDATE users SET bonus_spins=bonus_spins-1 WHERE id=?", (uid,))
     pr = rows("SELECT * FROM prizes")
     if not pr:
         return await q.answer("Sovrinlar sozlanmagan", show_alert=True)
-    total = sum(x["weight"] for x in pr)
+    # atomik yechish (ikki marta tez bosishdan himoya)
+    if kind == "paid":
+        c = ex("UPDATE users SET balance=balance-?, paid_used=paid_used+1 WHERE id=? AND balance>=? AND paid_used<?",
+               (sti("spin_price"), uid, sti("spin_price"), sti("paid_spins")))
+    elif kind == "free":
+        c = ex("UPDATE users SET free_used=free_used+1 WHERE id=? AND free_used<?", (uid, sti("free_spins")))
+    else:
+        c = ex("UPDATE users SET bonus_spins=bonus_spins-1 WHERE id=? AND bonus_spins>0", (uid,))
+    if c.rowcount < 1:
+        return await q.answer("❌ Spin qolmagan yoki almaz yetarli emas", show_alert=True)
+    total = sum(x["weight"] for x in pr) or 1
     x, acc, win = random.uniform(0, total), 0, pr[-1]
     for pz in pr:
         acc += pz["weight"]
@@ -864,7 +946,9 @@ async def cb_bonus(update, ctx, a):
                 return await q.answer(f"❌ Bajarilmadi: {t['title']}", show_alert=True)
         except Exception:
             pass
-    ex("UPDATE users SET bonus_spins=bonus_spins+1, bonus_date=? WHERE id=?", (today(), uid))
+    if ex("UPDATE users SET bonus_spins=bonus_spins+1, bonus_date=? WHERE id=? AND (bonus_date IS NULL OR bonus_date!=?)",
+          (today(), uid, today())).rowcount < 1:
+        return await q.answer("Bugun bonus olgansiz", show_alert=True)
     await q.answer("🎁 Bonus spin berildi!", show_alert=True)
     await aedit(update, "✅ Tasklar bajarildi! 🎁 Bonus spin hisobingizga qo'shildi. 🎰 Spin bo'limiga o'ting.")
 
@@ -911,6 +995,8 @@ async def cb_prof(update, ctx, a):
         setst(ctx, "ff_id")
         await say(update, "🆔 Free Fire ID raqamingizni yuboring (faqat raqam):", rk([B_BACK]))
     elif a[1] == "wd":
+        if not stb("withdraw_on"):
+            return await say(update, "🔒 Almaz yechish vaqtincha to'xtatilgan.")
         if not r["ff_id"]:
             setst(ctx, "ff_id")
             return await say(update, "🆔 Avval Free Fire ID raqamingizni yuboring:", rk([B_BACK]))
@@ -924,7 +1010,7 @@ async def cb_prof(update, ctx, a):
         sp = one("SELECT COUNT(*) FROM promo_uses WHERE user_id=?", (uid,))[0]
         od = one("SELECT COUNT(*) FROM orders WHERE user_id=?", (uid,))[0]
         await say(update, f"📈 <b>Statistika</b>\n\n👥 Takliflar: {r['refs']}\n💎 Jami topilgan: {r['earned']}\n🎰 Spinlar: {r['spins_total']}\n"
-                          f"🎁 Promo kodlar: {sp}\n🛒 Buyurtmalar: {od}\n📅 Qo'shilgan: {datetime.fromtimestamp(r['joined'], TZ):%d.%m.%Y}")
+                          f"🎁 Promo kodlar: {sp}\n🛒 Buyurtmalar: {od}\n📅 Qo'shilgan: {datetime.fromtimestamp(r['joined'] or 0, TZ):%d.%m.%Y}")
 
 
 async def st_ff_id(update, ctx, s, t):
@@ -938,16 +1024,20 @@ async def st_ff_id(update, ctx, s, t):
 async def st_wd(update, ctx, s, t):
     uid = update.effective_user.id
     r = get_user(uid)
+    if not stb("withdraw_on"):
+        clrst(ctx)
+        return await say(update, "🔒 Almaz yechish vaqtincha to'xtatilgan.", main_kb(uid))
     if not t.strip().isdigit():
         return await say(update, "❌ Faqat raqam yuboring.")
     n = int(t)
     if n < sti("min_withdraw") or n > r["balance"]:
         return await say(update, f"❌ Miqdor {sti('min_withdraw')} dan {r['balance']} gacha bo'lishi kerak.")
-    ex("UPDATE users SET balance=balance-? WHERE id=?", (n, uid))
+    if not debit(uid, n):
+        return await say(update, "❌ Balans yetarli emas.")
     wid = ex("INSERT INTO withdrawals(user_id,amount,ff_id,status,ts) VALUES(?,?,?,'pending',?)", (uid, n, r["ff_id"], ts())).lastrowid
     clrst(ctx)
     await say(update, f"✅ So'rov #{wid} yuborildi! Admin tekshirgach almazlar FF ID ga yuboriladi.", main_kb(uid))
-    await notify_admins(ctx, wd_text(wid), wd_kb(wid))
+    await notify_admins(ctx.bot, wd_text(wid), wd_kb(wid))
 
 
 def wd_text(wid):
@@ -965,8 +1055,10 @@ async def cb_wd(update, ctx, a):
     w = one("SELECT * FROM withdrawals WHERE id=?", (int(a[2]),))
     if not w or w["status"] != "pending":
         return await q.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
+    new = "done" if a[1] == "ok" else "rejected"
+    if ex("UPDATE withdrawals SET status=? WHERE id=? AND status='pending'", (new, w["id"])).rowcount < 1:
+        return await q.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
     if a[1] == "ok":
-        ex("UPDATE withdrawals SET status='done' WHERE id=?", (w["id"],))
         msg, mark = f"✅ Yechish #{w['id']} bajarildi! 💎 {w['amount']} FF ID ga yuborildi.", "✅ BAJARILDI"
         pc = st("proofs_chat").strip()
         if pc:
@@ -977,7 +1069,6 @@ async def cb_wd(update, ctx, a):
             except Exception as e:
                 log.warning("proof: %s", e)
     else:
-        ex("UPDATE withdrawals SET status='rejected' WHERE id=?", (w["id"],))
         ex("UPDATE users SET balance=balance+? WHERE id=?", (w["amount"], w["user_id"]))
         msg, mark = f"❌ Yechish #{w['id']} rad etildi. 💎 {w['amount']} balansingizga qaytarildi.", "❌ RAD ETILDI"
     await q.answer("Bajarildi")
@@ -1006,7 +1097,6 @@ async def cb_lvl(update, ctx, a):
 
 
 # ───────────────────────── SHERIK TOPISH ─────────────────────────
-PKB = (L_FIND, L_AD, L_PASS, L_GUIDE)
 INV = {}
 
 
@@ -1052,7 +1142,10 @@ async def cb_ptr(update, ctx, a):
     act = a[1]
     if act == "exit":
         await q.answer()
-        return await q.message.delete()
+        try:
+            return await q.message.delete()
+        except Exception:
+            return
     if act == "next":
         seen = ctx.user_data.setdefault("seen", [])
         r = pick_ad(uid, seen)
@@ -1080,6 +1173,8 @@ async def cb_ptr(update, ctx, a):
         sid = int(a[2])
         s = get_user(sid)
         await q.answer()
+        if not s:
+            return
         if act == "acc":
             await aedit(update, f"✅ Taklif qabul qilindi!\nSherigingiz: {mention(s)} {tag(s)}")
             try:
@@ -1107,7 +1202,9 @@ async def st_ad_mode(update, ctx, s, t):
        (uid, t, ts()))
     clrst(ctx)
     await say(update, "✅ <b>E'loningiz joylandi!</b>\nSherik chiqsa sizga xabar beramiz.", rk([L_FIND], [L_AD], [L_PASS], [L_GUIDE], [B_BACK]))
-    asyncio.create_task(notify_ad(ctx, uid, t))
+    task = asyncio.create_task(notify_ad(ctx, uid, t))
+    TASKS.add(task)
+    task.add_done_callback(TASKS.discard)
 
 
 async def notify_ad(ctx, uid, mode):
@@ -1239,13 +1336,11 @@ async def cb_x(update, ctx, a):
 
 
 async def create_order(ctx, uid, i, ff, note):
-    r = get_user(uid)
-    if r["balance"] < i["price"]:
+    if not debit(uid, i["price"]):
         return None
-    ex("UPDATE users SET balance=balance-? WHERE id=?", (i["price"], uid))
     oid = ex("INSERT INTO orders(user_id,item_id,name,cat,price,ff_id,note,status,ts) VALUES(?,?,?,?,?,?,?,'pending',?)",
              (uid, i["id"], i["name"], i["cat"], i["price"], ff, note, ts())).lastrowid
-    await notify_admins(ctx, ord_text(oid), ord_kb(oid))
+    await notify_admins(ctx.bot, ord_text(oid), ord_kb(oid))
     return oid
 
 
@@ -1309,11 +1404,12 @@ async def cb_ord(update, ctx, a):
     o = one("SELECT * FROM orders WHERE id=?", (int(a[2]),))
     if not o or o["status"] != "pending":
         return await q.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
+    new = "done" if a[1] == "ok" else "rejected"
+    if ex("UPDATE orders SET status=? WHERE id=? AND status='pending'", (new, o["id"])).rowcount < 1:
+        return await q.answer("Allaqachon ko'rib chiqilgan", show_alert=True)
     if a[1] == "ok":
-        ex("UPDATE orders SET status='done' WHERE id=?", (o["id"],))
         msg, mark = f"✅ Buyurtma #{o['id']} ({o['name']}) bajarildi!", "✅ BAJARILDI"
     else:
-        ex("UPDATE orders SET status='rejected' WHERE id=?", (o["id"],))
         ex("UPDATE users SET balance=balance+? WHERE id=?", (o["price"], o["user_id"]))
         msg, mark = f"❌ Buyurtma #{o['id']} rad etildi. 💎 {o['price']} qaytarildi.", "❌ RAD ETILDI"
     await q.answer("Bajarildi")
@@ -1331,25 +1427,35 @@ TASKS = set()
 def adm_kb():
     return IM([
         [C("📊 Statistika", "a:stats"), C("📢 Xabar yuborish", "a:bc")],
-        [C("👥 Foydalanuvchi", "a:usr"), C("⚙️ Sozlamalar", "as:l:0")],
+        [C("👥 Foydalanuvchilar", "a:um"), C("⚙️ Sozlamalar", "as:l:0")],
         [C("📣 Majburiy obuna", "ac:l"), C("🎁 Promo kodlar", "ap:l")],
         [C("🎰 Spin sovrinlari", "ar:l"), C("✅ Bonus tasklar", "at:l")],
         [C("🛒 Do'kon / Xizmatlar", "ae:l"), C("🧾 Buyurtmalar", "a:od")],
         [C("🏅 Ligalar", "al:l"), C("🛡 Adminlar", "aa:l")],
-        [C("💾 Zaxira nusxa (Backup)", "a:backup"), C("♻️ Bazani tiklash", "a:restore")],
-        [C("🔄 Botni o'chirish/Qayta yoqish", "a:toggle")]
-    ])
+        [C("💾 Backup / Restore", "a:bkm")]])
 
 
 async def admin_panel(update, ctx):
     if not is_admin(update.effective_user.id):
         return
     clrst(ctx)
-    await say(update, "👑 <b>Super Admin Panel</b>\n\nBotni 100% boshqarish markazi 👇", adm_kb())
+    await say(update, "👑 <b>Admin panel</b>\n\nBotni to'liq boshqarish markazi 👇", adm_kb())
 
 
 async def admin_cmd(update, ctx):
     await admin_panel(update, ctx)
+
+
+async def cancel_cmd(update, ctx):
+    clrst(ctx)
+    await say(update, "❌ Bekor qilindi.", main_kb(update.effective_user.id))
+
+
+async def backup_cmd(update, ctx):
+    if not is_admin(update.effective_user.id):
+        return
+    err = await make_backup(ctx.bot, force=True)
+    await say(update, "✅ Backup kanalga yuborildi." if not err else f"❌ Backup xatosi: {esc(err)}")
 
 
 def back(cb="a:home"):
@@ -1361,17 +1467,41 @@ async def crud_list(update, title, lines, dels, addcb, backcb="a:home"):
     await aedit(update, f"{title}\n\n" + "\n".join(lines or ["<i>Hozircha bo'sh</i>"]), IM(kb))
 
 
+# -- backup menyusi
+def bk_text():
+    if IS_PG:
+        return ("💾 <b>Backup</b>\n\n✅ Postgres (Neon) ishlatilmoqda — ma'lumotlar doimiy saqlanadi, "
+                "Telegram backup shart emas.")
+    last = datetime.fromtimestamp(_bk["ts"], TZ).strftime("%d.%m.%Y %H:%M:%S") if _bk["ts"] else "hali yuborilmagan"
+    return ("💾 <b>Backup / Restore</b>\n\n"
+            f"📡 Backup kanali: <code>{esc(BACKUP_CHAT) or 'BERILMAGAN ❗️'}</code>\n"
+            f"⏱ Oraliq: har {max(1, sti('backup_min'))} daqiqada (o'zgarish bo'lsa)\n"
+            f"🕒 Oxirgi backup: {last}\n"
+            f"📦 Hajmi: {_bk['size'] / 1024:.1f} KB\n"
+            f"👥 Hozir bazada: {one('SELECT COUNT(*) FROM users')[0]} foydalanuvchi\n"
+            f"{'⚠️ Oxirgi xato: ' + esc(_bk['err']) if _bk['err'] else '✅ Xato yo‘q'}\n\n"
+            "ℹ️ Render qayta deploy bo'lganda bot kanaldagi PIN qilingan faylni o'zi yuklab, bazani tiklaydi.\n"
+            "Bot kanalda <b>admin</b> bo'lishi va xabar yuborish + pin qilish huquqiga ega bo'lishi shart.")
+
+
+def bk_kb():
+    return IM([[C("💾 Hozir kanalga yuborish", "a:bknow")],
+               [C("📥 Faylni o'zimga yuklab olish", "a:bk"), C("♻️ Restore (fayldan)", "a:rs")],
+               [C("📄 Foydalanuvchilar CSV", "a:csv")], back()])
+
+
 async def cb_a(update, ctx, a):
     q, s = update.callback_query, a[1]
     if s == "home":
         clrst(ctx)
-        await aedit(update, "👑 <b>Super Admin Panel</b>\n\nBotni 100% boshqarish markazi 👇", adm_kb())
+        await q.answer()
+        await aedit(update, "👑 <b>Admin panel</b>\n\nBotni to'liq boshqarish markazi 👇", adm_kb())
     elif s == "stats":
         n = lambda sql, p=(): one(sql, p)[0]
-        day0 = int(now().replace(hour=0, minute=0, second=0).timestamp())
+        day0 = int(now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
         act = ts() - sti("ad_hours") * 3600
-        pend_o = n("SELECT COUNT(*) FROM orders WHERE status='pending'")
-        pend_w = n("SELECT COUNT(*) FROM withdrawals WHERE status='pending'")
+        tops = rows("SELECT id,username,name,refs FROM users WHERE refs>0 ORDER BY refs DESC LIMIT 5")
+        tl = "\n".join(f"  {i + 1}. {tag(r)} — {r['refs']} ta" for i, r in enumerate(tops)) or "  —"
         txt = ("📊 <b>Statistika</b>\n\n"
                f"👥 Foydalanuvchilar: {n('SELECT COUNT(*) FROM users')} (tasdiqlangan: {n('SELECT COUNT(*) FROM users WHERE verified=1')})\n"
                f"🆕 Bugun qo'shilgan: {n('SELECT COUNT(*) FROM users WHERE joined>?', (day0,))}\n"
@@ -1379,15 +1509,17 @@ async def cb_a(update, ctx, a):
                f"💎 Jami balans: {n('SELECT COALESCE(SUM(balance),0) FROM users')} | Jami topilgan: {n('SELECT COALESCE(SUM(earned),0) FROM users')}\n"
                f"🎰 Spinlar: {n('SELECT COALESCE(SUM(spins_total),0) FROM users')}\n"
                f"🎁 Promo ishlatilgan: {n('SELECT COUNT(*) FROM promo_uses')}\n"
-               f"🧾 Kutilayotgan buyurtma: {pend_o}\n"
-               f"💳 Kutilayotgan yechish: {pend_w}\n"
-               f"📢 Faol sherik e'lonlari: {n('SELECT COUNT(*) FROM partner_ads WHERE ts>?', (act,))}")
+               f"🧾 Kutilayotgan buyurtma: {n("SELECT COUNT(*) FROM orders WHERE status='pending'")}\n"
+               f"💳 Kutilayotgan yechish: {n("SELECT COUNT(*) FROM withdrawals WHERE status='pending'")}\n"
+               f"📢 Faol sherik e'lonlari: {n('SELECT COUNT(*) FROM partner_ads WHERE ts>?', (act,))}\n\n"
+               f"🏆 <b>Top taklifchilar:</b>\n{tl}")
         await q.answer()
         await aedit(update, txt, IM([back()]))
     elif s == "bc":
         setst(ctx, "adm_bc")
         await q.answer()
-        await aedit(update, "📢 <b>Xabar yuborish</b>\n\nHamma foydalanuvchilarga yuboriladigan xabarni yuboring (matn, rasm, video...):", IM([back()]))
+        await aedit(update, "📢 <b>Xabar yuborish</b>\n\nHamma foydalanuvchilarga yuboriladigan xabarni yuboring (matn, rasm, video...):\n"
+                            "<i>Bekor qilish: /cancel</i>", IM([back()]))
     elif s == "bcgo":
         d = ctx.user_data.pop("bc", None)
         await q.answer()
@@ -1397,38 +1529,72 @@ async def cb_a(update, ctx, a):
         t = asyncio.create_task(do_broadcast(ctx, q.message.chat_id, d[0], d[1]))
         TASKS.add(t)
         t.add_done_callback(TASKS.discard)
+    elif s == "um":
+        await q.answer()
+        await aedit(update, "👥 <b>Foydalanuvchilar boshqaruvi</b>",
+                    IM([[C("🔎 ID / @username bo'yicha", "a:usr")],
+                        [C("💰 Top balans", "au:ls:0:bal"), C("🆕 Yangilar", "au:ls:0:new")],
+                        [C("🚫 Banlanganlar", "au:ls:0:ban"), C("📄 CSV eksport", "a:csv")], back()]))
     elif s == "usr":
         setst(ctx, "adm_usr")
         await q.answer()
-        await aedit(update, "👥 Foydalanuvchi ID yoki @username yuboring:", IM([back()]))
+        await aedit(update, "👥 Foydalanuvchi ID yoki @username yuboring:", IM([back("a:um")]))
+    elif s == "csv":
+        await q.answer("Tayyorlanmoqda...")
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        cols = ["id", "username", "name", "phone", "verified", "banned", "ref_by", "balance", "earned", "points",
+                "refs", "ff_id", "level", "spins_total", "joined"]
+        w.writerow(cols)
+        for r in rows("SELECT * FROM users ORDER BY id"):
+            w.writerow([r[c] for c in cols])
+        await q.message.reply_document(document=("\ufeff" + buf.getvalue()).encode("utf-8"),
+                                       filename=f"users_{today()}.csv", caption="📄 Foydalanuvchilar ro'yxati")
     elif s == "od":
         await q.answer()
         os_ = rows("SELECT id FROM orders WHERE status='pending' ORDER BY id LIMIT 10")
         ws = rows("SELECT id FROM withdrawals WHERE status='pending' ORDER BY id LIMIT 10")
+        kb = IM([[C("📜 Tarix", "a:oh")], back()])
         if not os_ and not ws:
-            return await aedit(update, "🧾 Kutilayotgan buyurtma va yechishlar yo'q ✅", IM([back()]))
-        await aedit(update, f"🧾 Kutilayotgan: {len(os_)} buyurtma, {len(ws)} yechish (pastda)", IM([back()]))
+            return await aedit(update, "🧾 Kutilayotgan buyurtma va yechishlar yo'q ✅", kb)
+        await aedit(update, f"🧾 Kutilayotgan: {len(os_)} buyurtma, {len(ws)} yechish (pastda)", kb)
         for o in os_:
             await q.message.reply_text(ord_text(o["id"]), parse_mode=HTML, reply_markup=ord_kb(o["id"]))
         for w in ws:
             await q.message.reply_text(wd_text(w["id"]), parse_mode=HTML, reply_markup=wd_kb(w["id"]))
-    elif s == "backup":
-        await q.answer("⏳ Backup yuborilmoqda...")
-        await make_backup(ctx.bot, force=True)
-        await q.answer("✅ Backup muvaffaqiyatli yuborildi!", show_alert=True)
-    elif s == "restore":
-        await q.answer("⏳ Bazani tiklash boshlandi...")
-        success = await try_restore(ctx.bot)
-        if success:
-            await q.answer("✅ Baza muvaffaqiyatli tiklandi!", show_alert=True)
-            await aedit(update, "✅ <b>Baza to'liq tiklandi!</b>\nBot yangilangan ma'lumotlar bilan ishlayapti.", adm_kb())
-        else:
-            await q.answer("❌ Xatolik yuz berdi!", show_alert=True)
-    elif s == "toggle":
-        cur = stb("bot_enabled")
-        set_st("bot_enabled", "0" if cur else "1")
-        await q.answer(f"Bot {'o'chirildi' if cur else 'yoqildi'}!", show_alert=True)
-        await aedit(update, "👑 <b>Super Admin Panel</b>\n\nBotni 100% boshqarish markazi 👇", adm_kb())
+    elif s == "oh":
+        await q.answer()
+        em = {"pending": "⏳", "done": "✅", "rejected": "❌"}
+        ol = [f"{em.get(o['status'], '•')} #{o['id']} u:{o['user_id']} {esc(o['name'])} 💎{o['price']}"
+              for o in rows("SELECT * FROM orders ORDER BY id DESC LIMIT 15")]
+        wl = [f"{em.get(w['status'], '•')} #{w['id']} u:{w['user_id']} 💎{w['amount']} FF:{esc(w['ff_id'])}"
+              for w in rows("SELECT * FROM withdrawals ORDER BY id DESC LIMIT 15")]
+        await aedit(update, "📜 <b>Oxirgi buyurtmalar</b>\n" + ("\n".join(ol) or "—") +
+                    "\n\n💳 <b>Oxirgi yechishlar</b>\n" + ("\n".join(wl) or "—"), IM([back("a:od")]))
+    elif s == "bkm":
+        await q.answer()
+        await aedit(update, bk_text(), bk_kb())
+    elif s in ("bknow", "bk", "rs") and IS_PG:
+        await q.answer("Postgres rejimida bu kerak emas — ma'lumotlar doim saqlanadi.", show_alert=True)
+    elif s == "bknow":
+        await q.answer("Yuborilmoqda...")
+        err = await make_backup(ctx.bot, force=True)
+        await aedit(update, ("✅ <b>Backup kanalga yuborildi!</b>\n\n" if not err else f"❌ <b>Xato:</b> {esc(err)}\n\n") + bk_text(), bk_kb())
+    elif s == "bk":
+        await q.answer("Tayyorlanmoqda...")
+        path = tempfile.mktemp(suffix=".db")
+        try:
+            await asyncio.to_thread(snapshot, path)
+            with open(path, "rb") as f:
+                await q.message.reply_document(f, filename=f"backup_{now():%Y%m%d_%H%M}.db", caption="💾 Baza nusxasi")
+        finally:
+            if os.path.exists(path):
+                os.remove(path)
+    elif s == "rs":
+        setst(ctx, "adm_rs")
+        await q.answer()
+        await aedit(update, "♻️ <b>Restore</b>\n\nOldin olingan <code>.db</code> faylni yuboring.\n"
+                            "⚠️ Joriy baza to'liq almashtiriladi!\n<i>Bekor qilish: /cancel</i>", IM([back("a:bkm")]))
 
 
 async def do_broadcast(ctx, admin_chat, src_chat, src_msg):
@@ -1455,6 +1621,9 @@ async def adm_media(update, ctx, s):
         clrst(ctx)
         await say(update, "👆 Shu xabar hammaga yuborilsinmi?", IM([[C("✅ Yuborish", "a:bcgo"), C("❌ Bekor", "a:home")]]))
     elif s["n"] == "adm_rs":
+        if IS_PG:
+            clrst(ctx)
+            return await say(update, "Postgres rejimida restore kerak emas.")
         if not m.document:
             return await say(update, "❌ .db fayl yuboring.")
         tmp = DB_PATH + ".new"
@@ -1465,15 +1634,20 @@ async def adm_media(update, ctx, s):
             t.execute("SELECT COUNT(*) FROM users")
             t.close()
         except Exception:
-            os.remove(tmp)
+            if os.path.exists(tmp):
+                os.remove(tmp)
             return await say(update, "❌ Noto'g'ri baza fayli.")
         db.close()
         shutil.move(tmp, DB_PATH)
         connect()
+        _bk["ok"] = True
+        _bk["changes"] = -1
         clrst(ctx)
-        await say(update, "✅ Baza tiklandi!", main_kb(update.effective_user.id))
+        await say(update, "✅ Baza tiklandi! Kanalga yangi backup yuborilmoqda...", main_kb(update.effective_user.id))
+        await make_backup(ctx.bot, force=True)
 
 
+# -- foydalanuvchilar
 def ucard(r):
     nm = esc(r["name"])
     un = "@" + esc(r["username"]) if r["username"] else "—"
@@ -1486,22 +1660,66 @@ def ucard(r):
 def ukb(r):
     uid = r["id"]
     return IM([[C("✅ Unban" if r["banned"] else "🚫 Ban", f"au:ban:{uid}"), C("✉️ Xabar", f"au:msg:{uid}")],
-               [C("💎 Almaz ±", f"au:bal:{uid}"), C("⭐ Ball ±", f"au:pts:{uid}")], back()])
+               [C("💎 Almaz ±", f"au:bal:{uid}"), C("⭐ Ball ±", f"au:pts:{uid}")],
+               [C("✔️ Tasdiq yoq/o'ch", f"au:ver:{uid}"), C("🎮 FF ID", f"au:ff:{uid}")],
+               [C("🗑 Akkauntni o'chirish", f"au:del:{uid}")], back("a:um")])
+
+
+async def users_list(update, pg, mode):
+    where = "WHERE banned=1" if mode == "ban" else ""
+    order = "balance DESC" if mode == "bal" else "joined DESC"
+    tot = one(f"SELECT COUNT(*) FROM users {where}")[0]
+    rs = rows(f"SELECT id,name,balance,banned FROM users {where} ORDER BY {order} LIMIT 10 OFFSET ?", (pg * 10,))
+    kb = [[C(f"{'🚫' if r['banned'] else '👤'} {(r['name'] or str(r['id']))[:18]} • 💎{r['balance']}", f"au:v:{r['id']}")] for r in rs]
+    pages = max(1, (tot + 9) // 10)
+    nav = []
+    if pg > 0:
+        nav.append(C("◀️", f"au:ls:{pg - 1}:{mode}"))
+    nav.append(C(f"{pg + 1}/{pages}", f"au:ls:0:{mode}"))
+    if (pg + 1) * 10 < tot:
+        nav.append(C("▶️", f"au:ls:{pg + 1}:{mode}"))
+    title = {"bal": "💰 Top balans", "new": "🆕 Yangi foydalanuvchilar", "ban": "🚫 Banlanganlar"}[mode]
+    await aedit(update, f"{title} — jami: {tot}", IM(kb + [nav, back("a:um")]))
 
 
 async def cb_au(update, ctx, a):
-    q, act, uid = update.callback_query, a[1], int(a[2])
+    q, act = update.callback_query, a[1]
+    if act == "ls":
+        await q.answer()
+        return await users_list(update, int(a[2]), a[3])
+    uid = int(a[2])
     r = get_user(uid)
     if not r:
         return await q.answer("Topilmadi", show_alert=True)
-    if act == "ban":
-        upd(uid, banned=0 if r["banned"] else 1)
+    if act == "v":
+        await q.answer()
+        return await aedit(update, ucard(r), ukb(r))
+    if act in ("ban", "ver"):
+        if act == "ban":
+            upd(uid, banned=0 if r["banned"] else 1)
+        else:
+            upd(uid, verified=0 if r["verified"] else 1)
         await q.answer("Bajarildi")
         r = get_user(uid)
         return await aedit(update, ucard(r), ukb(r))
+    if act == "del":
+        await q.answer()
+        return await aedit(update, f"⚠️ <b>{esc(r['name'])}</b> ({uid}) akkaunti butunlay o'chiriladi. Tasdiqlaysizmi?",
+                           IM([[C("✅ Ha, o'chirish", f"au:delok:{uid}"), C("❌ Yo'q", f"au:v:{uid}")]]))
+    if act == "delok":
+        for sql in ("DELETE FROM users WHERE id=?", "DELETE FROM partner_ads WHERE user_id=?"):
+            ex(sql, (uid,))
+        SUBC.pop(uid, None)
+        await q.answer("O'chirildi")
+        return await aedit(update, "🗑 Akkaunt o'chirildi.", IM([back("a:um")]))
     await q.answer()
-    setst(ctx, "adm_umsg" if act == "msg" else "adm_uval", uid=uid, f=act)
-    await say(update, "✉️ Xabar matnini yuboring:" if act == "msg" else "🔢 Qo'shish/ayirish miqdori (masalan: 50 yoki -20):")
+    names = {"msg": "adm_umsg", "bal": "adm_uval", "pts": "adm_uval", "ff": "adm_uff"}
+    setst(ctx, names[act], uid=uid, f=act)
+    prompt = {"msg": "✉️ Xabar matnini yuboring:",
+              "bal": "🔢 Almaz: qo'shish/ayirish (masalan: 50 yoki -20), aniq qiymat uchun <code>=100</code>:",
+              "pts": "🔢 Ball: qo'shish/ayirish (masalan: 50 yoki -20):",
+              "ff": "🎮 Yangi FF ID yuboring (o'chirish uchun <code>-</code>):"}[act]
+    await say(update, prompt + "\n<i>Bekor qilish: /cancel</i>")
 
 
 async def st_adm_usr(update, ctx, s, t):
@@ -1514,16 +1732,30 @@ async def st_adm_usr(update, ctx, s, t):
 
 
 async def st_adm_uval(update, ctx, s, t):
-    if not re.fullmatch(r"-?\d+", t.strip()):
+    t = t.strip()
+    if not re.fullmatch(r"=?-?\d+", t):
         return await say(update, "❌ Butun son yuboring.")
-    n = int(t)
     if s["f"] == "bal":
-        credit(s["uid"], n)
+        if t.startswith("="):
+            ex("UPDATE users SET balance=? WHERE id=?", (max(0, int(t[1:])), s["uid"]))
+        else:
+            credit(s["uid"], int(t))
     else:
+        n = int(t.lstrip("="))
         ex("UPDATE users SET points=CASE WHEN points+?<0 THEN 0 ELSE points+? END WHERE id=?", (n, n, s["uid"]))
     clrst(ctx)
     r = get_user(s["uid"])
     await say(update, "✅ Bajarildi\n\n" + ucard(r), ukb(r))
+
+
+async def st_adm_uff(update, ctx, s, t):
+    t = t.strip()
+    if t != "-" and not re.fullmatch(r"\d{5,15}", t):
+        return await say(update, "❌ FF ID 5-15 ta raqam bo'lishi kerak.")
+    upd(s["uid"], ff_id=None if t == "-" else t)
+    clrst(ctx)
+    r = get_user(s["uid"])
+    await say(update, "✅ Saqlandi\n\n" + ucard(r), ukb(r))
 
 
 async def st_adm_umsg(update, ctx, s, t):
@@ -1535,6 +1767,7 @@ async def st_adm_umsg(update, ctx, s, t):
         await say(update, f"❌ Yuborilmadi: {esc(e)}")
 
 
+# -- sozlamalar
 async def cb_as(update, ctx, a):
     q, s = update.callback_query, a[1]
     keys = list(S.keys())
@@ -1587,6 +1820,7 @@ async def st_adm_set(update, ctx, s, t):
     await say(update, "✅ Saqlandi!", IM([[C("⚙️ Sozlamalarga", f"as:l:{list(S.keys()).index(k) // 8}")]]))
 
 
+# -- majburiy obuna kanallari
 async def cb_ac(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1620,6 +1854,7 @@ async def st_adm_ch(update, ctx, s, t):
     await say(update, f"✅ Qo'shildi: {esc(chat.title)}", IM([[C("📣 Kanallar", "ac:l")]]))
 
 
+# -- promo kodlar
 async def cb_ap(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1647,6 +1882,7 @@ async def st_adm_promo(update, ctx, s, t):
     await say(update, f"✅ Promo yaratildi: <code>{esc(code)}</code>", IM([[C("🎁 Promolar", "ap:l")]]))
 
 
+# -- spin sovrinlari
 async def cb_ar(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1672,6 +1908,7 @@ async def st_adm_prize(update, ctx, s, t):
     await say(update, "✅ Qo'shildi", IM([[C("🎰 Sovrinlar", "ar:l")]]))
 
 
+# -- bonus tasklar
 async def cb_at(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1695,6 +1932,7 @@ async def st_adm_task(update, ctx, s, t):
     await say(update, "✅ Task qo'shildi", IM([[C("✅ Tasklar", "at:l")]]))
 
 
+# -- do'kon / xizmatlar
 async def cb_ae(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1748,6 +1986,7 @@ async def st_adm_item_ed(update, ctx, s, t):
     await say(update, "✅ Saqlandi", IM([[C("📦 Mahsulot", f"ae:v:{s['id']}")]]))
 
 
+# -- ligalar
 async def cb_al(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1770,6 +2009,7 @@ async def st_adm_lg(update, ctx, s, t):
     await say(update, "✅ Qo'shildi", IM([[C("🏅 Ligalar", "al:l")]]))
 
 
+# -- adminlar
 async def cb_aa(update, ctx, a):
     q, s = update.callback_query, a[1]
     await q.answer()
@@ -1791,85 +2031,14 @@ async def st_adm_adm(update, ctx, s, t):
     await say(update, "✅ Admin qo'shildi", IM([[C("🛡 Adminlar", "aa:l")]]))
 
 
-# ───────────────────────── AVTO-BACKUP TIZIMI (100% ISHONCHLI) ─────────────────────────
-_bk = {"ok": False, "last_time": None, "msg_id": None}
-
-def _bcid():
-    return int(BACKUP_CHAT) if BACKUP_CHAT.lstrip("-").isdigit() else BACKUP_CHAT
-
-async def make_backup(bot, force=False):
-    if not BACKUP_CHAT or IS_PG:
-        return
-    path = tempfile.mktemp(suffix=".db")
-    try:
-        dst = sqlite3.connect(path)
-        with db:
-            db.backup(dst)
-        dst.close()
-        
-        file_size = os.path.getsize(path)
-        with open(path, "rb") as f:
-            m = await bot.send_document(
-                _bcid(), f, filename=f"backup_{now():%Y%m%d_%H%M}.db",
-                caption=f"💾 <b>Avto-Backup</b>\n📅 {now():%d.%m.%Y %H:%M}\n📦 Hajmi: {file_size/1024:.1f} KB",
-                parse_mode=HTML, disable_notification=True
-            )
-        
-        try:
-            if _bk["msg_id"]:
-                await bot.unpin_chat_message(_bcid())
-                await bot.delete_message(_bcid(), _bk["msg_id"])
-        except Exception:
-            pass
-        
-        await bot.pin_chat_message(_bcid(), m.message_id, disable_notification=True)
-        _bk.update(last_time=now().strftime("%H:%M"), msg_id=m.message_id)
-        log.info(f"✅ Backup muvaffaqiyatli yuborildi: {file_size/1024:.1f} KB")
-    except Exception as e:
-        log.error(f"❌ Backup xatosi: {e}")
-    finally:
-        if os.path.exists(path):
-            os.remove(path)
-
-async def try_restore(bot):
-    if not BACKUP_CHAT or IS_PG:
-        return True
-    try:
-        chat = await bot.get_chat(_bcid())
-        pm = chat.pinned_message
-        if not pm or not pm.document:
-            log.warning("⚠️ Backup kanalida pinlangan fayl topilmadi.")
-            return True
-            
-        tmp = DB_PATH + ".new"
-        f = await pm.document.get_file()
-        await f.download_to_drive(tmp)
-        
-        t = sqlite3.connect(tmp)
-        t.execute("SELECT COUNT(*) FROM users")
-        t.close()
-        
-        if db:
-            db.close()
-        shutil.move(tmp, DB_PATH)
-        connect()
-        
-        _bk["msg_id"] = pm.message_id
-        log.info("✅ Baza Telegram backupdan muvaffaqiyatli tiklandi!")
-        return True
-    except Exception as e:
-        log.error(f"❌ Restore xatosi: {e}")
-        return False
-
-async def backup_loop(app):
-    while True:
-        await asyncio.sleep(300) # Har 5 daqiqada (300 soniya)
-        await make_backup(app.bot, force=True)
-
-
 # ───────────────────────── ROUTER ─────────────────────────
+async def phone_menu(update, ctx):
+    setst(ctx, "phone")
+    await say(update, st("phone_text"), rk([B_BACK]))
+
+
 MENU = {
-    B_AI: ai_menu, B_EARN: earn, B_PROMO: promo_menu, B_SPIN: spin_menu, B_PHONE: None,
+    B_AI: ai_menu, B_EARN: earn, B_PROMO: promo_menu, B_SPIN: spin_menu, B_PHONE: phone_menu,
     B_PARTNER: partner_menu, B_TOP: top, B_PROF: profile, B_LVL: level_menu, B_SHOP: shop_menu, B_YT: yt_menu,
     B_ADMIN: admin_panel, L_SPIN: spin_choose, L_MYSPIN: my_spins, L_BONUS: bonus_menu, L_PHIST: promo_hist,
     L_FIND: partner_find, L_AD: ad_start, L_PASS: passport, L_GUIDE: guide,
@@ -1880,19 +2049,26 @@ for _k, _v in CATS.items():
     if _k != "service":
         MENU[_v] = cat_handler(_k)
 
-
-async def phone_menu(update, ctx):
-    setst(ctx, "phone")
-    await say(update, st("phone_text"), rk([B_BACK]))
-
-
-MENU[B_PHONE] = phone_menu
+# bo'limlarni admin paneldan yoqish/o'chirish
+FEAT = {B_AI: "ai_on", B_PHONE: "ai_on", L_AICHAT: "ai_on", L_AICHAR: "ai_on", L_AINICK: "ai_on",
+        B_SPIN: "spin_on", L_SPIN: "spin_on", L_MYSPIN: "spin_on", L_BONUS: "spin_on",
+        B_PROMO: "promo_on", L_PHIST: "promo_on",
+        B_PARTNER: "partner_on", L_FIND: "partner_on", L_AD: "partner_on", L_PASS: "partner_on",
+        B_SHOP: "shop_on", B_YT: "shop_on", L_SVC: "shop_on", L_MYORD: "shop_on"}
+for _v in CATS.values():
+    FEAT[_v] = "shop_on"
+STFEAT = {"promo": "promo_on", "phone": "ai_on", "ai_chat": "ai_on", "ai_charpick": "ai_on", "ai_char": "ai_on",
+          "ai_nick": "ai_on", "ad_mode": "partner_on", "pp_level": "partner_on", "pp_bio": "partner_on",
+          "shop_ffid": "shop_on", "svc_note": "shop_on"}
+CBFEAT = {"spin": "spin_on", "bonus": "spin_on", "ptr": "partner_on", "pp": "partner_on", "buy": "shop_on",
+          "buyok": "shop_on", "it": "shop_on", "cat": "shop_on"}
+LOCKED = "🔒 Bu bo'lim vaqtincha o'chirilgan."
 
 STATES = {
     "promo": st_promo, "phone": st_phone, "ai_chat": st_ai_chat, "ai_charpick": st_ai_charpick, "ai_char": st_ai_char,
     "ai_nick": st_ai_nick, "pp_level": st_pp_level, "pp_bio": st_pp_bio, "ff_id": st_ff_id, "ad_mode": st_ad_mode,
     "wd_amount": st_wd, "svc_note": st_svc_note, "shop_ffid": st_shop_ffid, "adm_usr": st_adm_usr,
-    "adm_uval": st_adm_uval, "adm_umsg": st_adm_umsg, "adm_set": st_adm_set, "adm_ch": st_adm_ch,
+    "adm_uval": st_adm_uval, "adm_umsg": st_adm_umsg, "adm_uff": st_adm_uff, "adm_set": st_adm_set, "adm_ch": st_adm_ch,
     "adm_promo": st_adm_promo, "adm_prize": st_adm_prize, "adm_task": st_adm_task, "adm_item_add": st_adm_item_add,
     "adm_item_ed": st_adm_item_ed, "adm_lg": st_adm_lg, "adm_adm": st_adm_adm,
 }
@@ -1906,21 +2082,33 @@ ADMIN_CB = {"ord", "wd", "a", "as", "ac", "ap", "ar", "at", "ae", "al", "aa", "a
 
 async def on_text(update, ctx):
     t = update.message.text
+    uid = update.effective_user.id
     if not await gate(update, ctx):
         return
     if t == B_BACK:
         return await home(update, ctx)
     s = getst(ctx)
     if t in MENU:
-        if t in (B_ADMIN,) and not is_admin(update.effective_user.id):
+        if t == B_ADMIN and not is_admin(uid):
             return
+        fk = FEAT.get(t)
+        if fk and not stb(fk) and not is_admin(uid):
+            return await say(update, LOCKED)
         clrst(ctx)
         return await MENU[t](update, ctx)
     if s and s["n"] in STATES:
-        if s["n"].startswith("adm_") and not is_admin(update.effective_user.id):
+        if s["n"].startswith("adm_") and not is_admin(uid):
             return clrst(ctx)
-        return await STATES[s["n"]](update, ctx, s, t)
-    await say(update, "Menyudan tanlang 👇", main_kb(update.effective_user.id))
+        fk = STFEAT.get(s["n"])
+        if fk and not stb(fk) and not is_admin(uid):
+            clrst(ctx)
+            return await say(update, LOCKED, main_kb(uid))
+        await STATES[s["n"]](update, ctx, s, t)
+        s2 = getst(ctx)
+        if s2:
+            save_state(ctx, s2)  # AI suhbat tarixi va h.k. o'zgargan bo'lsa saqlaymiz
+        return
+    await say(update, "Menyudan tanlang 👇", main_kb(uid))
 
 
 async def on_msg(update, ctx):
@@ -1945,12 +2133,19 @@ async def on_cb(update, ctx):
     if not h:
         return await q.answer()
     try:
-        if a[0] in ADMIN_CB and not is_admin(uid):
+        adm = is_admin(uid)
+        if a[0] in ADMIN_CB and not adm:
             return await q.answer("⛔ Ruxsat yo'q", show_alert=True)
-        if a[0] not in ("cap", "sub") and not is_admin(uid):
-            r = get_user(uid)
-            if not r or r["banned"] or not r["verified"] or not stb("bot_enabled"):
-                return await q.answer("⛔ Avval /start bosing", show_alert=True)
+        if not adm:
+            if not db_ready():
+                return await q.answer("🛠 Texnik ishlar, birozdan so'ng urinib ko'ring", show_alert=True)
+            if a[0] not in ("cap", "sub"):
+                r = get_user(uid)
+                if not r or r["banned"] or not r["verified"] or not stb("bot_enabled"):
+                    return await q.answer("⛔ Avval /start bosing", show_alert=True)
+            fk = CBFEAT.get(a[0])
+            if fk and not stb(fk):
+                return await q.answer(LOCKED, show_alert=True)
         await h(update, ctx, a)
     except Exception:
         log.exception("callback xatosi: %s", q.data)
@@ -1975,7 +2170,7 @@ web = Flask(__name__)
 
 @web.route("/")
 def index():
-    return "Bepul Olov Uz boti ishlayapti ✅ (Avto-Backup tizimi faol)"
+    return "Bepul Olov Uz boti ishlayapti ✅"
 
 
 def run_web():
@@ -1987,30 +2182,181 @@ def keepalive():
     if not url:
         return
     while True:
-        time.sleep(600)
+        time.sleep(300)
         try:
             httpx.get(url, timeout=20)
         except Exception:
             pass
 
 
+# ───────────────────────── AVTO-BACKUP / RESTORE (Telegram kanal) ─────────────────────────
+def _bcid():
+    return int(BACKUP_CHAT) if BACKUP_CHAT.lstrip("-").isdigit() else BACKUP_CHAT
+
+
+def snapshot(path):
+    """SQLite bazasining izchil nusxasini path ga yozadi (boshqa thread'da ishlatish xavfsiz)."""
+    dst = sqlite3.connect(path)
+    try:
+        db.backup(dst)
+    finally:
+        dst.close()
+
+
+async def make_backup(bot, force=False):
+    """Bazani kanalga yuboradi va PIN qiladi. None = muvaffaqiyat (yoki kerak emas), matn = xato."""
+    if IS_PG:
+        return None
+    if not BACKUP_CHAT:
+        return "BACKUP_CHAT sozlanmagan"
+    if not _bk["ok"]:
+        return "Baza hali tiklanmagan — backup to'xtatildi"
+    if _bk["busy"]:
+        return "Boshqa backup jarayonda"
+    ch = db.total_changes
+    if not force and ch == _bk["changes"]:
+        return None
+    _bk["busy"] = True
+    path = tempfile.mktemp(suffix=".db")
+    try:
+        await asyncio.to_thread(snapshot, path)
+        size = os.path.getsize(path)
+        nu = one("SELECT COUNT(*) FROM users")[0]
+        tb = one("SELECT COALESCE(SUM(balance),0) FROM users")[0]
+        with open(path, "rb") as f:
+            m = await bot.send_document(
+                _bcid(), f, filename=f"backup_{now():%Y%m%d_%H%M%S}.db", disable_notification=True,
+                caption=f"💾 Avto-backup\n🕒 {now():%d.%m.%Y %H:%M:%S}\n👥 {nu} foydalanuvchi | 💎 {tb} jami balans")
+        try:
+            await bot.pin_chat_message(_bcid(), m.message_id, disable_notification=True)
+        except Exception as e:
+            log.warning("PIN XATOSI — botga kanalda 'Xabarlarni pin qilish' huquqini bering: %s", e)
+            _bk["err"] = f"pin qilib bo'lmadi: {e}"
+        old = _bk["msg"]
+        _bk.update(changes=ch, msg=m.message_id, ts=ts(), size=size)
+        if old and old != m.message_id:
+            try:
+                await bot.delete_message(_bcid(), old)
+            except Exception:
+                pass
+        if "pin" not in _bk["err"]:
+            _bk["err"] = ""
+        _bk["warned"] = False
+        return None
+    except Exception as e:
+        log.warning("backup xatosi: %s", e)
+        _bk["err"] = str(e)[:200]
+        return str(e)
+    finally:
+        _bk["busy"] = False
+        if os.path.exists(path):
+            os.remove(path)
+
+
+async def try_restore(bot, recheck=False):
+    """True = baza tayyor (tiklandi yoki backup yo'q). False = xato, qayta uriniladi."""
+    tmp = DB_PATH + ".new"
+    try:
+        chat = await bot.get_chat(_bcid())
+        pm = chat.pinned_message
+        if not pm or not pm.document:
+            log.info("Kanalda PIN qilingan backup yo'q — yangi baza bilan boshlanadi.")
+            return True
+        _bk["had_pin"] = True
+        if recheck:
+            if pm.message_id == _bk["msg"]:
+                return True  # eski nusxa yangi backup yuborgani yo'q
+        elif one("SELECT COUNT(*) FROM users")[0] > 0:
+            _bk["msg"] = pm.message_id
+            return True
+        f = await pm.document.get_file()
+        await f.download_to_drive(tmp)
+        t = sqlite3.connect(tmp)
+        try:
+            n = t.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            if t.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise RuntimeError("backup fayli buzilgan")
+        finally:
+            t.close()
+        db.close()
+        shutil.move(tmp, DB_PATH)
+        connect()
+        _bk.update(msg=pm.message_id, changes=-1)
+        log.info("Baza Telegram backupdan tiklandi: %s foydalanuvchi", n)
+        try:
+            await notify_admins(bot, f"♻️ <b>Baza kanal backupidan tiklandi</b>\n👥 {n} foydalanuvchi, hamma ma'lumot joyida ✅")
+        except Exception:
+            pass
+        return True
+    except Exception as e:
+        log.warning("restore xatosi: %s", e)
+        _bk["err"] = f"restore: {str(e)[:150]}"
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+        return False
+
+
+async def backup_loop(app):
+    while True:
+        try:
+            if not _bk["ok"]:
+                _bk["ok"] = await try_restore(app.bot)
+                if not _bk["ok"]:
+                    if not _bk["warned"]:
+                        _bk["warned"] = True
+                        await notify_admins(app.bot, "⚠️ <b>Backup kanalidan bazani tiklab bo'lmadi.</b>\n"
+                                                     "BACKUP_CHAT to'g'ri ekanini va bot kanalda admin ekanini tekshiring. "
+                                                     "Tiklanmaguncha oddiy foydalanuvchilar uchun bot texnik ish rejimida.")
+                    await asyncio.sleep(20)
+                    continue
+            since = time.time() - _bk["ts"]
+            # muntazam: har N daqiqada; muhim o'zgarish (balans, buyurtma, yechish): 30 soniyada
+            if since >= max(1, sti("backup_min")) * 60 or (_bk["urgent"] and since >= 30):
+                if await make_backup(app.bot) is None:
+                    _bk["urgent"] = False
+        except Exception as e:
+            log.warning("backup_loop: %s", e)
+        await asyncio.sleep(10)
+
+
 async def post_init(app):
     if IS_PG:
         log.info("Postgres (Neon) ishlatilmoqda — ma'lumotlar doimiy.")
+        _bk["ok"] = True
         return
     if not BACKUP_CHAT:
-        log.warning("⚠️ BACKUP_CHAT topilmadi! Render deploy paytida baza o'chadi!")
+        log.warning("BACKUP_CHAT berilmagan — redeployda baza o'chadi!")
+        _bk["ok"] = True
         return
-    
-    log.info("🔄 Telegram backupdan tiklash tekshirilmoqda...")
-    await try_restore(app.bot)
-    log.info("🔄 Avtomatik backup tizimi (har 5 daqiqa) ishga tushdi.")
+    first = False
+    for _ in range(5):  # polling boshlanishidan OLDIN tiklashga urinamiz
+        if await try_restore(app.bot):
+            first = True
+            break
+        await asyncio.sleep(3)
+    if first and _bk["had_pin"]:
+        # Eski nusxa o'chayotganda yuboradigan OXIRGI backupni kutamiz va uni ham tiklaymiz
+        log.info("Deploy: eski nusxaning oxirgi backupini kutyapman (30s)...")
+        await asyncio.sleep(30)
+        for _ in range(3):
+            if await try_restore(app.bot, recheck=True):
+                break
+            await asyncio.sleep(3)
+    if first:
+        _bk["ok"] = True
     app.bot_data["bk_task"] = asyncio.create_task(backup_loop(app))
 
 
 async def post_stop(app):
-    log.info("Bot to'xtatilmoqda. Oxirgi backup yuborilmoqda...")
-    await make_backup(app.bot, force=True)
+    t = app.bot_data.get("bk_task")
+    if t:
+        t.cancel()
+    if _bk["ok"] and BACKUP_CHAT and not IS_PG:
+        _bk["busy"] = False
+        await make_backup(app.bot, force=True)
 
 
 def main():
@@ -2028,14 +2374,17 @@ def main():
            .get_updates_connect_timeout(30).get_updates_read_timeout(30)
            .get_updates_write_timeout(30).get_updates_pool_timeout(30)
            .post_init(post_init).post_stop(post_stop).build())
+    app.add_handler(TypeHandler(Update, track), group=-1)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("menu", menu_cmd))
+    app.add_handler(CommandHandler("cancel", cancel_cmd))
+    app.add_handler(CommandHandler("backup", backup_cmd))
     app.add_handler(CallbackQueryHandler(on_cb))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, on_msg))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (~filters.COMMAND | filters.Regex(r"^/default$")), on_msg))
     app.add_error_handler(on_error)
-    log.info("🚀 Bot muvaffaqiyatli ishga tushdi!")
-    app.run_polling(drop_pending_updates=True)
+    log.info("Bot ishga tushdi")
+    app.run_polling(drop_pending_updates=False)
 
 
 if __name__ == "__main__":
